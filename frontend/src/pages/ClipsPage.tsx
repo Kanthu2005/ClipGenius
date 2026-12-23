@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   CheckSquare,
   Download,
@@ -10,19 +10,24 @@ import {
   Scissors,
   Sparkles,
   Square,
+  Upload,
 } from 'lucide-react'
 import { api } from '../lib/api'
 import { categoryBadgeClass, cn, formatDuration, formatTimecode, scoreColor } from '../lib/utils'
 import { CLIP_CATEGORIES, type Clip, type ProjectDetail } from '../types'
 import { Modal } from '../components/ui/Modal'
 import { ExportModal } from '../components/editor/ExportModal'
+import { useToast } from '../components/ui/Toast'
 
 export function ClipsPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  const navigate = useNavigate()
+  const { notify } = useToast()
   const [project, setProject] = useState<ProjectDetail | null>(null)
   const [category, setCategory] = useState<string>('All Clips')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
+  const [upgrading, setUpgrading] = useState(false)
   const [previewClip, setPreviewClip] = useState<Clip | null>(null)
   const [exportClipIds, setExportClipIds] = useState<string[] | null>(null)
   const previewVideoRef = useRef<HTMLVideoElement>(null)
@@ -88,8 +93,54 @@ export function ClipsPage() {
     )
   }
 
+  const handleUpgradeWithAI = async () => {
+    if (!projectId) return
+    setUpgrading(true)
+    try {
+      await api.reanalyzeClips(projectId, { min_clips: 5, max_clips: 12, min_duration: 15, max_duration: 65 })
+      notify('Re-ranking your best clips with Gemini AI...', 'info')
+      navigate(`/projects/${projectId}/analysis`)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to upgrade clips', 'error')
+    } finally {
+      setUpgrading(false)
+    }
+  }
+
+  const hasLocalVideo = Boolean(project?.video)
+
   return (
     <div className="mx-auto max-w-7xl space-y-6">
+      {!hasLocalVideo && project.youtube_video_id && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-500/25 bg-indigo-500/[0.08] px-4 py-3 text-xs text-indigo-100">
+          <span>
+            <strong>YouTube AI Analysis Mode:</strong> Preview any recommended moment below via the embedded YouTube player. Upload the authorized MP4 file to trim & export downloadable 9:16 shorts.
+          </span>
+          <Link
+            to={`/create?projectId=${project.id}`}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-400"
+          >
+            <Upload className="h-3 w-3" /> Upload MP4
+          </Link>
+        </div>
+      )}
+
+      {project.analysis_engine === 'local_rules' && project.transcript_summary && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] px-4 py-3 text-xs text-amber-100">
+          <span>
+            These clips were scored by the basic <strong>Local Rule Engine</strong> (likely due to a temporary LLM spike). Upgrade them with <strong>Gemini AI</strong> in seconds without re-transcribing.
+          </span>
+          <button
+            type="button"
+            disabled={upgrading}
+            onClick={handleUpgradeWithAI}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+          >
+            <Sparkles className="h-3 w-3" /> {upgrading ? 'Upgrading...' : 'Upgrade with Gemini AI'}
+          </button>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
@@ -128,11 +179,12 @@ export function ClipsPage() {
 
           <button
             type="button"
-            disabled={project.clips.length === 0}
+            disabled={project.clips.length === 0 || !hasLocalVideo}
+            title={hasLocalVideo ? 'Export clips as MP4/ZIP' : 'Upload authorized MP4 to export'}
             onClick={() =>
               setExportClipIds(selectedIds.size > 0 ? Array.from(selectedIds) : project.clips.map((c) => c.id))
             }
-            className="gradient-accent-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-45"
+            className="gradient-accent-btn inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Download className="h-3.5 w-3.5" />
             {selectedIds.size > 0 ? `Export ${selectedIds.size} Selected` : 'Export All Clips'}
@@ -280,8 +332,10 @@ export function ClipsPage() {
                     </Link>
                     <button
                       type="button"
+                      disabled={!hasLocalVideo}
+                      title={hasLocalVideo ? 'Export MP4' : 'Upload authorized MP4 to export'}
                       onClick={() => setExportClipIds([clip.id])}
-                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-white px-2.5 py-2 text-[11px] font-semibold text-zinc-950 hover:bg-zinc-200"
+                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-white px-2.5 py-2 text-[11px] font-semibold text-zinc-950 hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Download className="h-3 w-3" /> Export
                     </button>
@@ -307,19 +361,29 @@ export function ClipsPage() {
       >
         {previewClip && (
           <div className="space-y-4">
-            <video
-              ref={previewVideoRef}
-              src={previewClip.preview_url || `/api/videos/${previewClip.project_id}/stream`}
-              controls
-              className="aspect-video w-full rounded-xl border border-white/10 bg-black"
-              onTimeUpdate={(e) => {
-                const v = e.currentTarget
-                if (v.currentTime >= previewClip.end_time) {
-                  v.pause()
-                  v.currentTime = previewClip.start_time
-                }
-              }}
-            />
+            {previewClip.preview_url ? (
+              <video
+                ref={previewVideoRef}
+                src={previewClip.preview_url}
+                controls
+                className="aspect-video w-full rounded-xl border border-white/10 bg-black"
+                onTimeUpdate={(e) => {
+                  const v = e.currentTarget
+                  if (v.currentTime >= previewClip.end_time) {
+                    v.pause()
+                    v.currentTime = previewClip.start_time
+                  }
+                }}
+              />
+            ) : project.youtube_video_id ? (
+              <iframe
+                title={previewClip.title}
+                src={`https://www.youtube.com/embed/${project.youtube_video_id}?start=${Math.floor(previewClip.start_time)}&end=${Math.ceil(previewClip.end_time)}&autoplay=1`}
+                allow="autoplay; encrypted-media; picture-in-picture"
+                allowFullScreen
+                className="aspect-video w-full rounded-xl border border-white/10 bg-black"
+              />
+            ) : null}
             <div className="rounded-xl border border-white/[0.06] bg-black/30 p-3.5 text-xs leading-relaxed text-zinc-300">
               {previewClip.transcript_text}
             </div>

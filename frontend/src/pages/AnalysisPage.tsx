@@ -101,10 +101,25 @@ export function AnalysisPage() {
     try {
       const newJob = await api.startAnalysis(projectId, { engine: 'auto' })
       setJob(newJob)
-      notify('Re-running AI analysis pipeline...', 'info')
+      notify('Re-running full analysis pipeline...', 'info')
       refresh()
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to start analysis', 'error')
+    } finally {
+      setRestarting(false)
+    }
+  }
+
+  const handleRerankClips = async () => {
+    if (!projectId) return
+    setRestarting(true)
+    try {
+      const newJob = await api.reanalyzeClips(projectId, { min_clips: 5, max_clips: 12, min_duration: 15, max_duration: 65 })
+      setJob(newJob)
+      notify('Re-ranking best clips with Gemini AI (skipping transcription)...', 'info')
+      refresh()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to re-rank clips', 'error')
     } finally {
       setRestarting(false)
     }
@@ -153,8 +168,19 @@ export function AnalysisPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          {project.video && (
+        <div className="flex flex-wrap items-center gap-2.5">
+          {project.transcript_summary && project.video && (
+            <button
+              type="button"
+              disabled={restarting || job?.status === 'running'}
+              onClick={handleRerankClips}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3.5 py-2 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-45"
+            >
+              <Sparkles className={cn('h-3.5 w-3.5', restarting && 'animate-spin')} />
+              Re-rank with AI
+            </button>
+          )}
+          {(project.video || project.source_type === 'youtube') && (
             <button
               type="button"
               disabled={restarting || job?.status === 'running'}

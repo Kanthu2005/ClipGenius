@@ -66,6 +66,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ url }),
     }),
+  importVideoUrl: (projectId: string, url: string) =>
+    request<VideoMeta>(`/api/videos/import-url/${projectId}`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
 
   uploadVideoWithProgress: (
     projectId: string,
@@ -118,6 +123,19 @@ export const api = {
     request<ProcessingJob>(`/api/analysis/${projectId}/start`, {
       method: 'POST',
       body: JSON.stringify(opts || { engine: 'auto' }),
+    }),
+  reanalyzeClips: (
+    projectId: string,
+    opts?: {
+      min_clips?: number
+      max_clips?: number
+      min_duration?: number
+      max_duration?: number
+    },
+  ) =>
+    request<ProcessingJob>(`/api/analysis/${projectId}/reanalyze-clips`, {
+      method: 'POST',
+      body: JSON.stringify({ engine: 'llm', ...(opts || {}) }),
     }),
   getAnalysisStatus: (projectId: string) => request<ProcessingJob | null>(`/api/analysis/${projectId}/status`),
   getTranscript: (projectId: string) => request<Transcript | null>(`/api/analysis/${projectId}/transcript`),

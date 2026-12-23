@@ -39,6 +39,14 @@ def serialize_video(video: Video | None) -> VideoOut | None:
 
 
 def serialize_clip(clip: Clip) -> ClipOut:
+    project = clip.project
+    has_video = bool(project and project.video)
+    yt_thumb = None
+    if project and project.youtube_video_id:
+        yt_thumb = f"https://i.ytimg.com/vi/{project.youtube_video_id}/hqdefault.jpg"
+    thumb_url = f"/api/clips/{clip.id}/thumbnail" if clip.thumbnail_path else yt_thumb
+    preview_url = f"/api/videos/{clip.project_id}/stream" if has_video else None
+
     return ClipOut(
         id=clip.id,
         project_id=clip.project_id,
@@ -62,8 +70,8 @@ def serialize_clip(clip: Clip) -> ClipOut:
         caption_config_json=clip.caption_config_json,
         active_speaker_json=clip.active_speaker_json,
         words_override_json=clip.words_override_json,
-        thumbnail_url=f"/api/clips/{clip.id}/thumbnail" if clip.thumbnail_path else None,
-        preview_url=f"/api/videos/{clip.project_id}/stream",
+        thumbnail_url=thumb_url,
+        preview_url=preview_url,
         is_selected=clip.is_selected,
         is_exported=clip.is_exported,
         created_at=clip.created_at,

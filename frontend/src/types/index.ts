@@ -46,6 +46,7 @@ export interface YouTubeInspectResult {
   caption_tracks: Array<{ id: string; language: string; name: string; track_kind?: string }>
   source_api: string
   can_direct_download: boolean
+  can_ai_analyze?: boolean
   compliance_notice: string
 }
 

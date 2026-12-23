@@ -19,12 +19,13 @@ from app.models import (
     TranscriptSegment,
     Video,
 )
-from app.services.ai_analysis import analyze_with_llm
+from app.services.ai_analysis import analyze_with_llm, analyze_youtube_url_with_gemini
 from app.services.caption_generation import collect_clip_words, generate_ass_subtitles
 from app.services.clip_detection import detect_clips_local_rules, normalize_llm_clips
 from app.services.job_events import event_manager, update_job_progress
-from app.services.speaker_detection import assign_speakers_acoustic, detect_faces_in_video
+from app.services.speaker_detection import SPEAKER_COLORS, assign_speakers_acoustic, detect_faces_in_video
 from app.services.transcription import transcribe_audio
+from app.services.youtube_service import inspect_youtube_url
 from app.services.video_processing import (
     bundle_files_zip,
     detect_scenes,
@@ -165,9 +166,18 @@ def run_analysis_pipeline(
                 job,
                 status="running",
                 stage="ai_analysis",
-                progress=72,
-                message=f"Analyzing conversation context with {active_llm or 'LLM'}...",
+                progress=70,
+                message=f"Analyzing entire transcript with {active_llm or 'LLM'}...",
             )
+            def _on_llm_progress(ratio: float, msg: str) -> None:
+                update_job_progress(
+                    db,
+                    job,
+                    status="running",
+                    stage="ai_analysis",
+                    progress=70 + int(ratio * 11),
+                    message=msg,
+                )
             try:
                 raw_clips, llm_provider_used = analyze_with_llm(
                     segments,
@@ -176,6 +186,7 @@ def run_analysis_pipeline(
                     max_clips=max_clips,
                     min_duration=min_duration,
                     max_duration=max_duration,
+                    on_progress=_on_llm_progress,
                 )
                 clip_candidates = normalize_llm_clips(
                     raw_clips,
@@ -484,6 +495,311 @@ def run_export_pipeline(export_job_id: str) -> None:
                 ej.project_id,
                 {"type": "export_progress", "export_id": ej.id, "status": "failed", "progress_percent": ej.progress_percent, "message": ej.message},
             )
+    finally:
+        db.close()
+
+
+def run_youtube_analysis_pipeline(
+    project_id: str,
+    job_id: str,
+    *,
+    min_clips: int = 5,
+    max_clips: int = 12,
+    min_duration: float = 15.0,
+    max_duration: float = 75.0,
+) -> None:
+    """Analyze a public YouTube URL directly using Google's official Gemini API."""
+    db = SessionLocal()
+    try:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        if not project or not job:
+            return
+        if not project.source_url:
+            raise RuntimeError("No YouTube URL saved on this project.")
+
+        project.status = "analyzing"
+        project.error_message = None
+        project.status_message = "Fetching official YouTube metadata..."
+        db.commit()
+        update_job_progress(db, job, status="running", stage="audio_extraction", progress=12, message="Fetching official YouTube metadata...")
+
+        yt_meta = inspect_youtube_url(project.source_url)
+        project.youtube_metadata_json = yt_meta
+        if yt_meta.get("title") and project.title.startswith("YouTube Video"):
+            project.title = yt_meta["title"]
+        db.commit()
+
+        update_job_progress(db, job, status="running", stage="transcription", progress=35, message="Sending public YouTube link to Gemini AI for audio & visual understanding...")
+        result, provider_used = analyze_youtube_url_with_gemini(
+            project.source_url,
+            title=yt_meta.get("title") or project.title,
+            duration_seconds=yt_meta.get("duration_seconds"),
+            min_clips=min_clips,
+            max_clips=max_clips,
+            min_duration=min_duration,
+            max_duration=max_duration,
+        )
+
+        update_job_progress(db, job, status="running", stage="ai_analysis", progress=78, message="Ranking best moments and creating clip cards...")
+        raw_clips = result.get("clips") or []
+        est_duration = float(result.get("duration_seconds") or yt_meta.get("duration_seconds") or 0.0)
+        summary = str(result.get("summary") or "").strip()
+        lang = str(result.get("language") or "en")
+
+        # Replace previous transcript/speakers/clips
+        old_tx = db.query(Transcript).filter(Transcript.project_id == project_id).first()
+        if old_tx:
+            db.delete(old_tx)
+        db.query(Speaker).filter(Speaker.project_id == project_id).delete()
+        db.query(Clip).filter(Clip.project_id == project_id).delete()
+        db.commit()
+
+        tx = Transcript(
+            project_id=project_id,
+            language=lang,
+            provider="gemini-youtube",
+            model_name=provider_used,
+            full_text=summary or "\n".join(str(c.get("transcript_text") or c.get("description") or "") for c in raw_clips),
+            word_count=sum(len(str(c.get("transcript_text") or "").split()) for c in raw_clips),
+            duration_seconds=est_duration,
+        )
+        db.add(tx)
+        db.flush()
+
+        speakers_raw = result.get("speakers") or [{"label": "Speaker 1", "display_name": "Main Speaker", "estimated_seconds": est_duration}]
+        for idx, sp in enumerate(speakers_raw[:6]):
+            db.add(
+                Speaker(
+                    project_id=project_id,
+                    label=str(sp.get("label") or f"Speaker {idx + 1}"),
+                    display_name=str(sp.get("display_name") or sp.get("label") or f"Speaker {idx + 1}"),
+                    color_hex=SPEAKER_COLORS[idx % len(SPEAKER_COLORS)],
+                    total_speaking_seconds=round(float(sp.get("estimated_seconds") or 0.0), 1),
+                    segment_count=1,
+                    face_position="center",
+                )
+            )
+
+        valid_cats = {"Viral Moments", "Funny", "Educational", "Motivational", "Emotional", "Interesting Discussions"}
+        created_count = 0
+        for idx, item in enumerate(raw_clips[:max_clips]):
+            try:
+                s_t = max(0.0, float(item.get("start_time", 0.0)))
+                e_t = float(item.get("end_time", s_t + 30.0))
+            except (TypeError, ValueError):
+                continue
+            if e_t <= s_t + 2.0:
+                continue
+            dur = round(e_t - s_t, 2)
+            cat = str(item.get("category") or "Viral Moments")
+            if cat not in valid_cats:
+                cat = "Viral Moments"
+            score = max(10, min(99, int(round(float(item.get("engagement_score", 85))))))
+            hook = max(10, min(99, int(round(float(item.get("hook_strength", score))))))
+            tx_text = str(item.get("transcript_text") or item.get("description") or "").strip()
+
+            db.add(
+                TranscriptSegment(
+                    transcript_id=tx.id,
+                    segment_index=idx,
+                    start_time=round(s_t, 2),
+                    end_time=round(e_t, 2),
+                    text=tx_text or str(item.get("title") or "Highlighted Moment"),
+                    speaker_label=str((speakers_raw[0] if speakers_raw else {}).get("label") or "Speaker 1"),
+                    words_json=[],
+                )
+            )
+            db.add(
+                Clip(
+                    project_id=project_id,
+                    title=str(item.get("title") or "Highlighted Moment")[:240],
+                    description=str(item.get("description") or "")[:600],
+                    category=cat,
+                    start_time=round(s_t, 2),
+                    end_time=round(e_t, 2),
+                    duration=dur,
+                    transcript_text=tx_text,
+                    engagement_score=score,
+                    hook_strength=hook,
+                    selection_reason=str(item.get("selection_reason") or "Selected by Gemini AI video analysis."),
+                    source_engine="llm",
+                    aspect_ratio="9:16",
+                    crop_mode="center",
+                    crop_x_offset=0.5,
+                    crop_y_offset=0.42,
+                    crop_zoom=1.0,
+                    caption_style="bold_pop",
+                    is_selected=True,
+                )
+            )
+            created_count += 1
+
+        if created_count == 0:
+            raise RuntimeError("Gemini returned no valid timestamped clips for this video.")
+
+        project.status = "completed"
+        project.analysis_engine = "llm"
+        project.llm_provider_used = provider_used
+        project.status_message = f"Identified {created_count} best clips from YouTube video via {provider_used}. Upload the authorized MP4 file to render/export trimmed downloads."
+        project.error_message = None
+        db.commit()
+
+        update_job_progress(
+            db,
+            job,
+            status="completed",
+            stage="completed",
+            progress=100,
+            message=project.status_message,
+            metadata={"clip_count": created_count, "source_engine": "llm", "llm_provider_used": provider_used, "youtube_mode": True},
+        )
+    except Exception as exc:
+        logger.error("YouTube analysis failed for project %s: %s\n%s", project_id, exc, traceback.format_exc())
+        project = db.query(Project).filter(Project.id == project_id).first()
+        job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        if project:
+            project.status = "failed"
+            project.error_message = str(exc)
+            project.status_message = "YouTube AI analysis failed"
+            db.commit()
+        if job:
+            update_job_progress(db, job, status="failed", stage="failed", progress=job.progress_percent, message=str(exc), error_detail=str(exc))
+    finally:
+        db.close()
+
+
+def run_reanalyze_clips_pipeline(
+    project_id: str,
+    job_id: str,
+    *,
+    min_clips: int = 5,
+    max_clips: int = 12,
+    min_duration: float = 15.0,
+    max_duration: float = 75.0,
+) -> None:
+    """Re-run Gemini AI moment detection using the already-saved Whisper transcript (fast!)."""
+    settings = get_settings()
+    db = SessionLocal()
+    try:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        tx = db.query(Transcript).filter(Transcript.project_id == project_id).first()
+        video = db.query(Video).filter(Video.project_id == project_id).first()
+        if not project or not job or not tx:
+            raise RuntimeError("Existing transcript not found. Run full analysis first.")
+
+        seg_rows = (
+            db.query(TranscriptSegment)
+            .filter(TranscriptSegment.transcript_id == tx.id)
+            .order_by(TranscriptSegment.segment_index.asc())
+            .all()
+        )
+        segments = [
+            {
+                "segment_index": s.segment_index,
+                "start_time": s.start_time,
+                "end_time": s.end_time,
+                "text": s.text,
+                "speaker_label": s.speaker_label,
+                "words_json": s.words_json or [],
+            }
+            for s in seg_rows
+        ]
+        if not segments:
+            raise RuntimeError("Transcript has no segments.")
+
+        total_dur = (video.duration_seconds if video else 0.0) or tx.duration_seconds or float(segments[-1]["end_time"])
+        project.status = "analyzing"
+        project.error_message = None
+        db.commit()
+
+        update_job_progress(db, job, status="running", stage="ai_analysis", progress=20, message="Re-scanning full transcript with Gemini AI for the absolute best clips...")
+
+        def _on_prog(ratio: float, msg: str) -> None:
+            update_job_progress(db, job, status="running", stage="ai_analysis", progress=20 + int(ratio * 60), message=msg)
+
+        raw_clips, llm_provider_used = analyze_with_llm(
+            segments,
+            total_duration=total_dur,
+            min_clips=min_clips,
+            max_clips=max_clips,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            on_progress=_on_prog,
+        )
+        clip_candidates = normalize_llm_clips(
+            raw_clips,
+            segments,
+            total_duration=total_dur,
+            max_clips=max_clips,
+            source_engine="llm",
+        )
+        if not clip_candidates:
+            raise RuntimeError("LLM returned no valid clips after boundary snapping.")
+
+        db.query(Clip).filter(Clip.project_id == project_id).delete()
+        db.commit()
+
+        total_c = max(1, len(clip_candidates))
+        video_path = Path(video.file_path) if video and Path(video.file_path).exists() else None
+        for idx, cand in enumerate(clip_candidates):
+            face_info = (
+                detect_faces_in_video(video_path, sample_count=4, start_time=cand["start_time"], end_time=cand["end_time"])
+                if video_path
+                else {"layout": "center", "dominant_x": 0.5, "dominant_y": 0.42, "face_count_max": 0}
+            )
+            clip = Clip(
+                project_id=project_id,
+                title=cand["title"],
+                description=cand["description"],
+                category=cand["category"],
+                start_time=cand["start_time"],
+                end_time=cand["end_time"],
+                duration=cand["duration"],
+                transcript_text=cand["transcript_text"],
+                engagement_score=cand["engagement_score"],
+                hook_strength=cand["hook_strength"],
+                selection_reason=cand["selection_reason"],
+                source_engine="llm",
+                aspect_ratio="9:16",
+                crop_mode="auto_face" if face_info.get("face_count_max", 0) > 0 else "center",
+                crop_x_offset=float(face_info.get("dominant_x", 0.5)),
+                crop_y_offset=float(face_info.get("dominant_y", 0.42)),
+                crop_zoom=1.0,
+                caption_style="bold_pop",
+                active_speaker_json=face_info,
+                is_selected=True,
+            )
+            db.add(clip)
+            db.flush()
+            if video_path:
+                thumb_file = settings.thumbnail_path / f"clip_{clip.id}.jpg"
+                try:
+                    extract_thumbnail(video_path, thumb_file, timestamp=cand["start_time"] + min(2.0, cand["duration"] * 0.25), width=540)
+                    clip.thumbnail_path = str(thumb_file)
+                except Exception:
+                    pass
+            db.commit()
+            update_job_progress(db, job, status="running", stage="clip_generation", progress=80 + int(((idx + 1) / total_c) * 18), message=f"Updated clip {idx + 1}/{total_c}: {clip.title}")
+
+        project.status = "completed"
+        project.analysis_engine = "llm"
+        project.llm_provider_used = llm_provider_used
+        project.status_message = f"Upgraded to {len(clip_candidates)} AI-selected best clips via {llm_provider_used}."
+        project.error_message = None
+        db.commit()
+        update_job_progress(db, job, status="completed", stage="completed", progress=100, message=project.status_message, metadata={"clip_count": len(clip_candidates), "llm_provider_used": llm_provider_used})
+    except Exception as exc:
+        logger.error("Re-analyze clips failed for %s: %s", project_id, exc)
+        project = db.query(Project).filter(Project.id == project_id).first()
+        job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
+        if project:
+            project.status = "completed" if db.query(Clip).filter(Clip.project_id == project_id).count() > 0 else "failed"
+            project.error_message = str(exc)
+            db.commit()
+        if job:
+            update_job_progress(db, job, status="failed", stage="failed", progress=job.progress_percent, message=str(exc), error_detail=str(exc))
     finally:
         db.close()
 

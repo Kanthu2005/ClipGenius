@@ -63,8 +63,13 @@ class YouTubeInspectResponse(BaseModel):
     caption_tracks: list[dict[str, Any]] = []
     source_api: str = "none"
     can_direct_download: bool = False
+    can_ai_analyze: bool = False
     compliance_notice: str
     project_id: str | None = None
+
+
+class ImportVideoUrlRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2048)
 
 
 # ── Speakers & Transcript ────────────────────────────────────────────────────

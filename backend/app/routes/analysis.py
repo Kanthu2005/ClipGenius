@@ -17,7 +17,12 @@ from app.schemas.api import (
     TranscriptSegmentOut,
 )
 from app.services.job_events import event_manager
-from app.workers.tasks import analyze_project_task, run_analysis_pipeline
+from app.workers.tasks import (
+    analyze_project_task,
+    run_analysis_pipeline,
+    run_reanalyze_clips_pipeline,
+    run_youtube_analysis_pipeline,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Analysis"])
@@ -33,10 +38,49 @@ def start_analysis(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     video = db.query(Video).filter(Video.project_id == project_id).first()
-    if not video:
-        raise HTTPException(status_code=400, detail="Please upload a video file before running analysis.")
-
     settings = get_settings()
+
+    # Branch 1: YouTube URL project with no local video file -> direct Gemini AI YouTube analysis!
+    if not video and project.source_type == "youtube" and project.source_url:
+        if not settings.GEMINI_API_KEY:
+            raise HTTPException(
+                status_code=400,
+                detail="Direct YouTube link analysis requires GEMINI_API_KEY in backend/.env. Alternatively, upload an authorized video file.",
+            )
+        job = ProcessingJob(
+            project_id=project_id,
+            job_type="analysis",
+            status="queued",
+            stage="queued",
+            progress_percent=0,
+            message="Queued for Gemini AI YouTube video analysis...",
+            metadata_json={"mode": "youtube_gemini"},
+        )
+        db.add(job)
+        project.status = "analyzing"
+        project.status_message = "Analyzing YouTube link with Gemini AI..."
+        project.error_message = None
+        db.commit()
+        db.refresh(job)
+
+        t = threading.Thread(
+            target=run_youtube_analysis_pipeline,
+            kwargs={
+                "project_id": project_id,
+                "job_id": job.id,
+                "min_clips": payload.min_clips,
+                "max_clips": payload.max_clips,
+                "min_duration": payload.min_duration,
+                "max_duration": payload.max_duration,
+            },
+            daemon=True,
+        )
+        t.start()
+        return ProcessingJobOut.model_validate(job)
+
+    if not video:
+        raise HTTPException(status_code=400, detail="Please upload a video file, import a direct video URL, or provide a valid YouTube link before running analysis.")
+
     if payload.engine == "llm" and not settings.active_llm_provider():
         raise HTTPException(
             status_code=400,
@@ -91,6 +135,54 @@ def start_analysis(
         )
         t.start()
 
+    return ProcessingJobOut.model_validate(job)
+
+
+@router.post("/api/analysis/{project_id}/reanalyze-clips", response_model=ProcessingJobOut)
+def reanalyze_clips(
+    project_id: str,
+    payload: StartAnalysisRequest,
+    db: Session = Depends(get_db),
+) -> ProcessingJobOut:
+    """Fast upgrade: re-run Gemini AI clip selection on the saved transcript without re-transcribing."""
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    tx = db.query(Transcript).filter(Transcript.project_id == project_id).first()
+    if not tx:
+        raise HTTPException(status_code=400, detail="No saved transcript found. Run full analysis first.")
+    settings = get_settings()
+    if not settings.active_llm_provider():
+        raise HTTPException(status_code=400, detail="No LLM API key configured in backend/.env.")
+
+    job = ProcessingJob(
+        project_id=project_id,
+        job_type="analysis",
+        status="queued",
+        stage="ai_analysis",
+        progress_percent=10,
+        message="Queued for AI best-clip re-ranking...",
+        metadata_json={"mode": "reanalyze_clips"},
+    )
+    db.add(job)
+    project.status = "analyzing"
+    project.status_message = "Re-ranking clips with AI..."
+    db.commit()
+    db.refresh(job)
+
+    t = threading.Thread(
+        target=run_reanalyze_clips_pipeline,
+        kwargs={
+            "project_id": project_id,
+            "job_id": job.id,
+            "min_clips": payload.min_clips,
+            "max_clips": payload.max_clips,
+            "min_duration": payload.min_duration,
+            "max_duration": payload.max_duration,
+        },
+        daemon=True,
+    )
+    t.start()
     return ProcessingJobOut.model_validate(job)
 
 

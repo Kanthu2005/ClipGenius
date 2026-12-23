@@ -300,28 +300,38 @@ export function EditorPage() {
           <div className="surface-card flex flex-col items-center justify-center rounded-2xl bg-[#0b0b0e] p-5">
             {/* Aspect-ratio masked live video frame */}
             <div className={cn('relative overflow-hidden rounded-2xl border border-white/15 bg-black shadow-2xl', frameClass)}>
-              <video
-                ref={videoRef}
-                src={clip.preview_url || `/api/videos/${clip.project_id}/stream`}
-                className="h-full w-full object-cover"
-                style={{
-                  objectPosition: `${cropX * 100}% ${cropY * 100}%`,
-                  transform: `scale(${cropZoom})`,
-                  transformOrigin: `${cropX * 100}% ${cropY * 100}%`,
-                }}
-                onTimeUpdate={(e) => {
-                  const v = e.currentTarget
-                  setCurrentTime(v.currentTime)
-                  if (v.currentTime >= endTime) {
-                    v.pause()
-                    v.currentTime = startTime
-                    setPlaying(false)
-                  }
-                }}
-                onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
-                onClick={handleTogglePlay}
-              />
+              {clip.preview_url ? (
+                <video
+                  ref={videoRef}
+                  src={clip.preview_url}
+                  className="h-full w-full object-cover"
+                  style={{
+                    objectPosition: `${cropX * 100}% ${cropY * 100}%`,
+                    transform: `scale(${cropZoom})`,
+                    transformOrigin: `${cropX * 100}% ${cropY * 100}%`,
+                  }}
+                  onTimeUpdate={(e) => {
+                    const v = e.currentTarget
+                    setCurrentTime(v.currentTime)
+                    if (v.currentTime >= endTime) {
+                      v.pause()
+                      v.currentTime = startTime
+                      setPlaying(false)
+                    }
+                  }}
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onClick={handleTogglePlay}
+                />
+              ) : project.youtube_video_id ? (
+                <iframe
+                  title={clip.title}
+                  src={`https://www.youtube.com/embed/${project.youtube_video_id}?start=${Math.floor(startTime)}&end=${Math.ceil(endTime)}`}
+                  allow="autoplay; encrypted-media; picture-in-picture"
+                  allowFullScreen
+                  className="h-full w-full"
+                />
+              ) : null}
 
               {/* Live synchronized caption overlay */}
               {activeCaptionGroup && (
